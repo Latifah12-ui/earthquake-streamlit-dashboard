@@ -66,8 +66,6 @@ Perhatian: dengan `REPLACE_FACT = True`, isi `fact_events` diganti sesuai window
 DB_URL = "postgresql://<user>:<password>@<host-session-pooler>:5432/postgres"
 ```
 
-Jangan commit `DB_URL` atau password ke repository.
-
 ## Tim
 
 | Nama | NIM | Tanggung jawab |
