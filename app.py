@@ -1,70 +1,89 @@
-import streamlit as st
 import pandas as pd
 import plotly.express as px
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
+import psycopg2
+import streamlit as st
 
-st.set_page_config(page_title="Earthquake Monitoring", page_icon="🌍", layout="wide")
-st.title("🌍 Global Earthquake Monitoring Dashboard")
-st.caption("Pipeline: USGS API → PySpark (Google Colab) → Supabase PostgreSQL → Streamlit Cloud")
+st.set_page_config(page_title="Dashboard gempa UTC", layout="wide")
 
-@st.cache_resource
-def get_engine():
-    cfg = st.secrets["database"]
-    url = URL.create(
-        drivername="postgresql+psycopg2",
-        username=cfg["user"],
-        password=cfg["password"],
-        host=cfg["host"],
-        port=int(cfg["port"]),
-        database=cfg["dbname"],
-        query={"sslmode": "require"},
-    )
-    return create_engine(url, pool_pre_ping=True)
 
-@st.cache_data(ttl=60)
-def load_data():
-    engine = get_engine()
-    with engine.connect() as conn:
-        df_clean = pd.read_sql(
-            text("SELECT * FROM public.earthquakes_clean ORDER BY event_time DESC"), conn)
-        df_summary = pd.read_sql(
-            text("SELECT * FROM public.earthquakes_summary ORDER BY total_events DESC"), conn)
-    return df_clean, df_summary
+@st.cache_data(ttl=300)
+def query(sql):
+    conn = psycopg2.connect(st.secrets["DB_URL"], connect_timeout=15)
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(sql)
+            return pd.DataFrame(cur.fetchall(), columns=[d[0] for d in cur.description])
+    finally:
+        conn.close()
 
-if st.button("🔄 Refresh Data from Supabase"):
-    st.cache_data.clear()
 
-df_clean, df_summary = load_data()
+df = query("""SELECT event_id, event_time_utc, magnitude, depth_km, latitude, longitude, place,
+    country_region, mag_category, depth_category, tsunami, alert, sig, event_type FROM fact_events""")
+st.title("Aktivitas gempa (UTC)")
+if df.empty:
+    st.info("Tabel fact_events masih kosong. Jalankan notebook ETL dulu.")
+    st.stop()
 
-# Filter sidebar
-st.sidebar.header("Filter Data")
-min_mag = st.sidebar.slider("Minimum Magnitude", 0.0, 8.0, 2.0, 0.5)
-search_place = st.sidebar.text_input("Search Location (e.g., Alaska, Japan)")
+df["event_time_utc"] = pd.to_datetime(df["event_time_utc"], utc=True)
+df["alert"] = df["alert"].fillna("tanpa alert")
+total = len(df)
 
-filtered = df_clean[df_clean["magnitude"] >= min_mag].copy()
-if search_place:
-    filtered = filtered[filtered["place"].str.contains(search_place, case=False, na=False)]
+s = st.sidebar
+first, last = df.event_time_utc.min().date(), df.event_time_utc.max().date()
+dates = s.date_input("Rentang tanggal UTC", (first, last), first, last)
+start, end = (dates[0], dates[-1]) if dates else (first, last)
+mask = df.event_time_utc.dt.date.between(start, end)
 
-# Metrik KPI
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total Events", len(filtered))
-c2.metric("Average Magnitude", f"{filtered['magnitude'].mean():.2f}" if len(filtered) else "0.00")
-c3.metric("Max Magnitude", f"{filtered['magnitude'].max():.2f}" if len(filtered) else "0.00")
-c4.metric("Tsunami Alerts", int(filtered["tsunami"].fillna(0).sum()) if len(filtered) else 0)
+countries = s.multiselect("Negara/wilayah", sorted(df.country_region.dropna().unique()))
+if countries:
+    mask &= df.country_region.isin(countries)
 
-# Grafik & Peta
-col_left, col_right = st.columns([1, 1.3])
-with col_left:
-    st.subheader("Events by Magnitude Category")
-    fig_bar = px.bar(df_summary, x="magnitude_category", y="total_events",
-                     color="magnitude_category", text="total_events")
-    st.plotly_chart(fig_bar, use_container_width=True)
+for col, label in [("magnitude", "Magnitudo"), ("depth_km", "Kedalaman (km)")]:
+    lo, hi = float(df[col].min()), float(df[col].max())
+    if lo < hi:
+        a, b = s.slider(label, lo, hi, (lo, hi))
+        mask &= df[col].between(a, b)
 
-with col_right:
-    st.subheader("Earthquake Epicenter Map")
-    if len(filtered) > 0:
-        st.map(filtered.rename(columns={"latitude": "lat", "longitude": "lon"}))
+for col, label in [("mag_category", "Kategori magnitudo"), ("depth_category", "Kategori kedalaman"),
+                   ("alert", "Level alert"), ("event_type", "Tipe event")]:
+    picked = s.multiselect(label, sorted(df[col].dropna().unique()))
+    if picked:
+        mask &= df[col].isin(picked)
+if s.checkbox("Hanya event berflag tsunami"):
+    mask &= df.tsunami == 1
 
-st.subheader("Cleaned Earthquake Records")
-st.dataframe(filtered, use_container_width=True)
+f = df[mask]
+k = st.columns(4)
+k[0].metric("Event terfilter", f"{len(f):,}", f"dari {total:,}", delta_color="off")
+k[1].metric("Magnitudo maks.", "-" if f.empty else f"{f.magnitude.max():.1f}")
+k[2].metric("Rata-rata kedalaman", "-" if f.empty else f"{f.depth_km.mean():.1f} km")
+k[3].metric("Flag tsunami", int((f.tsunami == 1).sum()))
+
+t1, t2, t3, t4 = st.tabs(["Ringkasan", "Peta", "Data", "Riwayat run"])
+if f.empty:
+    t1.info("Tidak ada event yang cocok. Longgarkan filter.")
+else:
+    with t1:
+        daily = f.groupby(f.event_time_utc.dt.date).size().rename("jumlah").reset_index()
+        st.plotly_chart(px.line(daily, x="event_time_utc", y="jumlah", title="Tren harian", markers=True))
+        a, b = st.columns(2)
+        a.plotly_chart(px.histogram(f, x="magnitude", title="Distribusi magnitudo"))
+        b.plotly_chart(px.histogram(f, x="depth_km", title="Distribusi kedalaman"))
+        top = f.country_region.value_counts().head(10).rename_axis("wilayah").reset_index(name="jumlah")
+        st.plotly_chart(px.bar(top, x="jumlah", y="wilayah", orientation="h", title="10 wilayah teratas")
+                        .update_yaxes(autorange="reversed"))
+    with t2:
+        st.plotly_chart(px.scatter_geo(f, lat="latitude", lon="longitude", color="depth_category",
+                                       hover_name="place", hover_data=["magnitude", "depth_km"],
+                                       projection="natural earth"))
+with t3:
+    word = st.text_input("Cari lokasi atau ID")
+    shown = f
+    if word:
+        shown = f[f.place.str.contains(word, case=False, na=False, regex=False)
+                  | f.event_id.str.contains(word, case=False, regex=False)]
+    st.dataframe(shown.sort_values("event_time_utc", ascending=False), hide_index=True)
+with t4:
+    st.dataframe(query("""SELECT run_id, window_start_utc, window_end_utc, raw_count, clean_count,
+        rejected_count, execution_duration_sec, status FROM pipeline_runs
+        ORDER BY created_at DESC LIMIT 50"""), hide_index=True)
