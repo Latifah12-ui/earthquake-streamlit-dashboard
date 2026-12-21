@@ -54,7 +54,8 @@ if s.checkbox("Hanya event berflag tsunami"):
 
 f = df[mask]
 k = st.columns(4)
-k[0].metric("Event terfilter", f"{len(f):,}", f"dari {total:,}", delta_color="off")
+k[0].metric("Event terfilter", f"{len(f):,}")
+k[0].caption(f"dari {total:,} event")
 k[1].metric("Magnitudo maks.", "-" if f.empty else f"{f.magnitude.max():.1f}")
 k[2].metric("Rata-rata kedalaman", "-" if f.empty else f"{f.depth_km.mean():.1f} km")
 k[3].metric("Flag tsunami", int((f.tsunami == 1).sum()))
